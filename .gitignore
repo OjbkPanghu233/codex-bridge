@@ -1,0 +1,6 @@
+data/
+ui/node_modules/
+ui/src_backup_v2/
+.DS_Store
+Thumbs.db
+*.log
