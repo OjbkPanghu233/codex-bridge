@@ -2,7 +2,7 @@
   "name": "codex-bridge",
   "displayName": "Codex Bridge",
   "description": "Connects Antigravity to the local OpenAI Codex CLI via an MCP server, asynchronous `codex` subagent, proactive collaboration rule, and real-time Codex Monitor panel.",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "author": "OjbkPanghu233",
   "repository": "https://github.com/OjbkPanghu233/codex-bridge",
   "logo": "assets/logo.svg",

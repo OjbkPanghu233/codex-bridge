@@ -41,7 +41,7 @@ Antigravity 会自动发现该目录并加载插件，无需手动注册。
 
 ### 3. 日常使用
 
-- **自动协同与委派**：正常在对话中开发即可。内置规则会自动引导 Antigravity 在并行编码、独立 Code Review、疑难排查时拉起异步 `codex` 子代理，或直接调用 `codex_run` / `codex_reply` / `codex_review`。
+- **自动协同与委派**：正常在对话中开发即可。内置规则会自动引导 Antigravity 在并行编码、独立 Code Review、疑难排查时拉起异步 `codex` 子代理，或直接调用 `codex_run` / `codex_reply` / `codex_review`（配合 `codex_wait` / `codex_cancel` 分片等待长任务，避免触发宿主 180s MCP 调用超时）。
 - **打开实时监控面板**：
   - 点击右侧辅助面板的 **`+`** → **Codex Monitor**，或从 **Plugins** 菜单 / 左侧全局栏打开。
   - 在对话中直接说 *"打开 Codex Monitor"* 也会自动呼出面板。
@@ -66,7 +66,7 @@ flowchart LR
     UI["Codex Monitor<br/>ui://codex-bridge/monitor.html"]
     DISK[("Run Logs<br/>${PLUGIN_DATA}/runs/*.jsonl")]
 
-    AG -- "codex_run / reply / review" --> MCP
+    AG -- "codex_run / reply / review / wait / cancel" --> MCP
     MCP -- "stdin prompt & spawn" --> CLI
     CLI -- "stdout JSONL / stderr" --> MCP
     MCP -- "实时落盘" --> DISK
@@ -78,7 +78,7 @@ flowchart LR
 
 | 模块 | 路径 | 实现说明 |
 | :--- | :--- | :--- |
-| **MCP 桥接与流式引擎** | `mcp/server.mjs` | 零外部依赖的 Node.js JSON-RPC 2.0 Stdio 服务。通过 `spawn` 拉起 `codex exec --json`（以及 `resume` / `review`），按行实时解析 JSONL 事件流并追加写入 `${PLUGIN_DATA}/runs/<run_id>.jsonl`，保证服务重启后仍可回溯历史。中止任务时在 Windows 上通过 `taskkill /T /F` 清理完整子进程树。 |
+| **MCP 桥接与流式引擎** | `mcp/server.mjs` | 零外部依赖的 Node.js JSON-RPC 2.0 Stdio 服务。通过 `spawn` 拉起 `codex exec --json`（以及 `resume` / `review`），支持分片异步等待（`wait_seconds` 默认 120s / 上限 150s、`codex_wait`、`codex_cancel`）与同 `thread_id` 并发写锁防冲突守卫，按行实时解析 JSONL 事件流并追加写入 `${PLUGIN_DATA}/runs/<run_id>.jsonl`，保证服务重启后仍可回溯历史。中止任务时在 Windows 上通过 `taskkill /T /F` 清理完整子进程树。 |
 | **原生 MCP App 面板** | `ui/src/` → `ui/dist/monitor.html` | 基于 `@modelcontextprotocol/ext-apps` 构建，由 `esbuild` 打包为单个自包含 HTML，通过 MCP 资源 `ui://codex-bridge/monitor.html` 挂载到 `aux_pane` 与 `global` 入口。UI 采用壳层一次挂载 + keyed DOM 增量协调，轮询刷新时保留展开状态与滚动位置，自动适配宿主明暗主题。 |
 | **子代理与协作规则** | `agents/codex.md`<br/>`rules/AGENTS.md`<br/>`skills/codex-orchestrator/` | 定义独立的异步 `codex` 子代理（默认 `flash` 模型）和全局协作规范，明确何时并行委派、如何复用 `thread_id` 续聊以及何时交由主 Agent 验收 `git diff`。 |
 

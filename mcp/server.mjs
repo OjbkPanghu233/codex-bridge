@@ -18,7 +18,7 @@ const PLUGIN_ROOT = path.resolve(__dirname, "..");
 
 const SERVER_INFO = {
   name: "codex-bridge",
-  version: "2.0.0",
+  version: "2.1.0",
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([
@@ -49,6 +49,8 @@ const MAX_RAW_EVENTS_PER_RUN = 200;
 const MAX_STDERR_LINES = 200;
 const MAX_OUTPUT_CHARS = 12000;
 const MAX_PROMPT_PREVIEW = 180;
+const DEFAULT_WAIT_SECONDS = 120;
+const MAX_WAIT_SECONDS = 150;
 
 try {
   mkdirSync(RUNS_DIR, { recursive: true });
@@ -58,7 +60,7 @@ try {
 
 let runSeq = 0;
 const runs = new Map(); // runId -> runState
-const activeProcesses = new Map(); // runId -> { child, cancel }
+const activeProcesses = new Map(); // runId -> { child, cancel, promise, run }
 
 function truncateText(text, maxLen) {
   if (typeof text !== "string") return "";
@@ -813,7 +815,105 @@ function resolveCodexLauncher() {
   };
 }
 
-function runCodex(
+function normalizeWaitSeconds(raw) {
+  if (raw === undefined || raw === null || raw === "") {
+    return DEFAULT_WAIT_SECONDS;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n)) {
+    return DEFAULT_WAIT_SECONDS;
+  }
+  return Math.max(0, Math.min(MAX_WAIT_SECONDS, n));
+}
+
+function findActiveRunByThreadId(threadId) {
+  if (!threadId) return null;
+  for (const entry of activeProcesses.values()) {
+    if (
+      entry?.run &&
+      entry.run.status === "running" &&
+      entry.run.thread_id === threadId
+    ) {
+      return entry.run;
+    }
+  }
+  return null;
+}
+
+function buildRunningSnapshot(run) {
+  const nowMs = Date.now();
+  const elapsedSeconds = Math.max(0, Math.round((nowMs - run.started_ms) / 1000));
+  const recentActivity = run.timeline.slice(-6).map((entry) => ({
+    kind: entry.kind,
+    title: entry.title,
+    status: entry.status,
+    text: shortOneLine(entry.text || "", 160),
+    ts: entry.ts,
+  }));
+  const recentStderr = run.stderr_lines
+    .slice(-5)
+    .map((line) => shortOneLine(typeof line === "string" ? line : line?.text || "", 200))
+    .filter(Boolean);
+
+  return {
+    ok: true,
+    pending: true,
+    status: "running",
+    run_id: run.id,
+    tool: run.tool,
+    thread_id: run.thread_id,
+    elapsed_seconds: elapsedSeconds,
+    timeout_seconds: run.timeout_seconds,
+    phase: run.phase,
+    stats: { ...run.stats },
+    usage: run.usage,
+    recent_activity: recentActivity,
+    recent_stderr: recentStderr.length > 0 ? recentStderr : undefined,
+    next_action: `Codex is still running in the background (${elapsedSeconds}s / ${run.timeout_seconds}s). Call codex_wait with run_id "${run.id}" to continue waiting for completion. Do NOT start a duplicate codex_run or codex_reply on the same thread while it is running. Call codex_cancel with run_id "${run.id}" if it appears stuck.`,
+  };
+}
+
+function buildFinalResultFromRun(run) {
+  if (run.final_result) {
+    return run.final_result;
+  }
+  ensureRunLogLoaded(run);
+  const durationMs =
+    run.ended_ms != null
+      ? Math.max(0, run.ended_ms - run.started_ms)
+      : Math.max(0, Date.now() - run.started_ms);
+  const stderrText = run.stderr_lines
+    .map((line) => (typeof line === "string" ? line : line?.text || ""))
+    .filter(Boolean)
+    .join("\n")
+    .trim();
+
+  const res = {
+    ok: run.status === "completed",
+    pending: false,
+    status: run.status,
+    run_id: run.id,
+    duration_ms: durationMs,
+    exit_code: run.exit_code,
+    thread_id: run.thread_id,
+    reply: run.reply || "",
+    usage: run.usage,
+    stats: { ...run.stats },
+    stderr: stderrText || undefined,
+  };
+  if (run.status === "cancelled") {
+    res.cancelled = true;
+  }
+  if (run.status === "timed_out") {
+    res.timed_out = true;
+  }
+  if (run.error) {
+    res.error = run.error;
+  }
+  return res;
+}
+
+function startCodexRun(
   args,
   {
     tool = "codex_run",
@@ -825,102 +925,100 @@ function runCodex(
     timeoutSeconds = 600,
   } = {}
 ) {
-  return new Promise((resolve) => {
-    const run = createRunRecord({
-      tool,
-      cwd,
-      sandbox,
-      model,
-      prompt,
-      threadId: initialThreadId,
-      timeoutSeconds,
-    });
+  const run = createRunRecord({
+    tool,
+    cwd,
+    sandbox,
+    model,
+    prompt,
+    threadId: initialThreadId,
+    timeoutSeconds,
+  });
 
-    const launcher = resolveCodexLauncher();
-    const child = spawn(launcher.command, [...launcher.prefixArgs, ...args], {
-      cwd: cwd || process.cwd(),
-      shell: launcher.shell,
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
+  const launcher = resolveCodexLauncher();
+  const child = spawn(launcher.command, [...launcher.prefixArgs, ...args], {
+    cwd: cwd || process.cwd(),
+    shell: launcher.shell,
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+  });
 
-    run.pid = child.pid ?? null;
+  run.pid = child.pid ?? null;
 
-    let stdoutAll = "";
-    let stdoutBuf = "";
-    let stderrAll = "";
-    let stderrBuf = "";
-    let timedOut = false;
-    let cancelled = false;
-    let settled = false;
-    const completedMessages = [];
+  let stdoutAll = "";
+  let stdoutBuf = "";
+  let stderrAll = "";
+  let stderrBuf = "";
+  let timedOut = false;
+  let cancelled = false;
+  let settled = false;
+  const completedMessages = [];
 
-    function processStdoutLine(rawLine) {
-      const line = rawLine.trim();
-      if (!line) return;
-      const ts = new Date().toISOString();
-      try {
-        const evt = JSON.parse(line);
-        safeAppendJsonl(getRunLogPath(run.id), {
-          kind: "codex_event",
-          ts,
-          event: evt,
-        });
-        applyCodexEvent(run, evt, ts, true);
-
-        if (
-          evt.type === "item.completed" &&
-          evt.item &&
-          evt.item.type === "agent_message" &&
-          typeof evt.item.text === "string"
-        ) {
-          completedMessages.push(evt.item.text);
-          run.reply = completedMessages.join("\n\n");
-        }
-      } catch {
-        safeAppendJsonl(getRunLogPath(run.id), {
-          kind: "stdout_text",
-          ts,
-          text: line,
-        });
-        pushTimelineEntry(run, {
-          id: `txt_${run.timeline.length + 1}`,
-          kind: "stdout",
-          title: "Output",
-          status: "completed",
-          text: truncateText(line, MAX_OUTPUT_CHARS),
-          ts,
-        });
-      }
-    }
-
-    function cancelRun(reason = "Cancelled by user from Codex Monitor") {
-      if (settled || cancelled) return false;
-      cancelled = true;
-      run.error = reason;
-      run.phase = "Cancelling...";
-      const ts = new Date().toISOString();
-      pushTimelineEntry(run, {
-        id: `life_cancel_${Date.now()}`,
-        kind: "system",
-        title: "Cancel requested",
-        status: "failed",
-        text: reason,
-        ts,
-      });
+  function processStdoutLine(rawLine) {
+    const line = rawLine.trim();
+    if (!line) return;
+    const ts = new Date().toISOString();
+    try {
+      const evt = JSON.parse(line);
       safeAppendJsonl(getRunLogPath(run.id), {
-        kind: "lifecycle",
+        kind: "codex_event",
         ts,
-        title: "Cancel requested",
-        status: "failed",
-        text: reason,
+        event: evt,
       });
-      terminateChildTree(child);
-      return true;
+      applyCodexEvent(run, evt, ts, true);
+
+      if (
+        evt.type === "item.completed" &&
+        evt.item &&
+        evt.item.type === "agent_message" &&
+        typeof evt.item.text === "string"
+      ) {
+        completedMessages.push(evt.item.text);
+        run.reply = completedMessages.join("\n\n");
+      }
+    } catch {
+      safeAppendJsonl(getRunLogPath(run.id), {
+        kind: "stdout_text",
+        ts,
+        text: line,
+      });
+      pushTimelineEntry(run, {
+        id: `txt_${run.timeline.length + 1}`,
+        kind: "stdout",
+        title: "Output",
+        status: "completed",
+        text: truncateText(line, MAX_OUTPUT_CHARS),
+        ts,
+      });
     }
+  }
 
-    activeProcesses.set(run.id, { child, cancel: cancelRun });
+  function cancelRun(reason = "Cancelled by user from Codex Monitor") {
+    if (settled || cancelled) return false;
+    cancelled = true;
+    run.error = reason;
+    run.phase = "Cancelling...";
+    const ts = new Date().toISOString();
+    pushTimelineEntry(run, {
+      id: `life_cancel_${Date.now()}`,
+      kind: "system",
+      title: "Cancel requested",
+      status: "failed",
+      text: reason,
+      ts,
+    });
+    safeAppendJsonl(getRunLogPath(run.id), {
+      kind: "lifecycle",
+      ts,
+      title: "Cancel requested",
+      status: "failed",
+      text: reason,
+    });
+    terminateChildTree(child);
+    return true;
+  }
 
+  const promise = new Promise((resolve) => {
     const timer = setTimeout(() => {
       if (settled) return;
       timedOut = true;
@@ -983,12 +1081,16 @@ function runCodex(
       });
       persistIndex();
 
-      resolve({
+      const res = {
         ok: false,
+        pending: false,
+        status: "failed",
         run_id: run.id,
         error: run.error,
         stderr: stderrAll.trim() || undefined,
-      });
+      };
+      run.final_result = res;
+      resolve(res);
     });
 
     child.on("close", (code) => {
@@ -1060,10 +1162,13 @@ function runCodex(
       persistIndex();
 
       const durationMs = Math.max(0, nowMs - run.started_ms);
+      let res;
 
       if (cancelled) {
-        resolve({
+        res = {
           ok: false,
+          pending: false,
+          status: "cancelled",
           cancelled: true,
           run_id: run.id,
           duration_ms: durationMs,
@@ -1073,13 +1178,12 @@ function runCodex(
           usage: run.usage,
           stats: { ...run.stats },
           stderr: stderrAll.trim() || undefined,
-        });
-        return;
-      }
-
-      if (timedOut) {
-        resolve({
+        };
+      } else if (timedOut) {
+        res = {
           ok: false,
+          pending: false,
+          status: "timed_out",
           timed_out: true,
           run_id: run.id,
           duration_ms: durationMs,
@@ -1089,21 +1193,26 @@ function runCodex(
           usage: run.usage,
           stats: { ...run.stats },
           stderr: stderrAll.trim() || undefined,
-        });
-        return;
+        };
+      } else {
+        res = {
+          ok: code === 0,
+          pending: false,
+          status: run.status,
+          run_id: run.id,
+          duration_ms: durationMs,
+          exit_code: code,
+          thread_id: run.thread_id,
+          reply,
+          error: code === 0 ? undefined : run.error,
+          usage: run.usage,
+          stats: { ...run.stats },
+          stderr: stderrAll.trim() || undefined,
+        };
       }
 
-      resolve({
-        ok: code === 0,
-        run_id: run.id,
-        duration_ms: durationMs,
-        exit_code: code,
-        thread_id: run.thread_id,
-        reply,
-        usage: run.usage,
-        stats: { ...run.stats },
-        stderr: stderrAll.trim() || undefined,
-      });
+      run.final_result = res;
+      resolve(res);
     });
 
     if (typeof prompt === "string" && prompt.length > 0) {
@@ -1111,6 +1220,55 @@ function runCodex(
     }
     child.stdin.end();
   });
+
+  activeProcesses.set(run.id, { child, cancel: cancelRun, promise, run });
+  return { run, promise };
+}
+
+async function waitForRun(runId, waitSeconds = DEFAULT_WAIT_SECONDS) {
+  const run = runs.get(runId);
+  if (!run) {
+    return {
+      ok: false,
+      pending: false,
+      run_id: runId,
+      error: `Run not found: ${runId}`,
+    };
+  }
+
+  const active = activeProcesses.get(runId);
+  if (!active || run.status !== "running") {
+    return buildFinalResultFromRun(run);
+  }
+
+  const clampedWait = normalizeWaitSeconds(waitSeconds);
+  if (clampedWait <= 0) {
+    return buildRunningSnapshot(run);
+  }
+
+  let waitTimer = null;
+  const sliceResult = await Promise.race([
+    active.promise.then((finalRes) => ({ done: true, res: finalRes })),
+    new Promise((resolve) => {
+      waitTimer = setTimeout(() => {
+        resolve({ done: false });
+      }, clampedWait * 1000);
+    }),
+  ]);
+
+  if (waitTimer) {
+    clearTimeout(waitTimer);
+  }
+
+  if (sliceResult.done) {
+    return sliceResult.res;
+  }
+
+  if (run.status !== "running") {
+    return buildFinalResultFromRun(run);
+  }
+
+  return buildRunningSnapshot(run);
 }
 
 function buildMonitorSnapshot({
@@ -1187,7 +1345,7 @@ const TOOLS = [
   {
     name: "codex_run",
     description:
-      "Start a new OpenAI Codex CLI task non-interactively via `codex exec`. Streams live progress to Codex Monitor and returns the Codex reply and `thread_id` so you can continue the same session with `codex_reply`.",
+      "Start a new OpenAI Codex CLI task non-interactively via `codex exec`. Streams live progress to Codex Monitor. Waits up to `wait_seconds` (default 120s, max 150s, or 0 for immediate async return) to avoid MCP client timeouts; if Codex is still running, returns `{ pending: true, status: \"running\", run_id }` so you can continue waiting with `codex_wait` without killing or duplicating the job.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1214,7 +1372,13 @@ const TOOLS = [
         },
         timeout_seconds: {
           type: "number",
-          description: "Timeout in seconds (default: 600).",
+          description:
+            "Overall Codex execution budget in seconds (default: 600). Do NOT shrink this to avoid MCP timeouts—use `wait_seconds` + `codex_wait` instead.",
+        },
+        wait_seconds: {
+          type: "number",
+          description:
+            "Max seconds to wait in this MCP call before returning a pending snapshot with `run_id` (default: 120, max: 150, 0 = return immediately).",
         },
       },
       required: ["prompt"],
@@ -1223,7 +1387,7 @@ const TOOLS = [
   {
     name: "codex_reply",
     description:
-      "Continue an existing OpenAI Codex session by `thread_id` via `codex exec resume`, preserving full context from previous turns and streaming progress to Codex Monitor.",
+      "Continue an existing OpenAI Codex session by `thread_id` via `codex exec resume`, preserving full context from previous turns and streaming progress to Codex Monitor. Uses wait-sliced async execution (`wait_seconds`, default 120s, max 150s) and rejects concurrent calls while another run on the same `thread_id` is still active.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1254,7 +1418,13 @@ const TOOLS = [
         },
         timeout_seconds: {
           type: "number",
-          description: "Timeout in seconds (default: 600).",
+          description:
+            "Overall Codex execution budget in seconds (default: 600). Do NOT shrink this to avoid MCP timeouts—use `wait_seconds` + `codex_wait` instead.",
+        },
+        wait_seconds: {
+          type: "number",
+          description:
+            "Max seconds to wait in this MCP call before returning a pending snapshot with `run_id` (default: 120, max: 150, 0 = return immediately).",
         },
       },
       required: ["thread_id", "prompt"],
@@ -1263,7 +1433,7 @@ const TOOLS = [
   {
     name: "codex_review",
     description:
-      "Run a non-interactive code review on a Git repository using `codex exec review`, streaming progress to Codex Monitor.",
+      "Run a non-interactive code review on a Git repository using `codex exec review`, streaming progress to Codex Monitor. Uses wait-sliced async execution (`wait_seconds`, default 120s, max 150s); call `codex_wait` if it returns `pending: true`.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1281,10 +1451,56 @@ const TOOLS = [
         },
         timeout_seconds: {
           type: "number",
-          description: "Timeout in seconds (default: 600).",
+          description:
+            "Overall Codex execution budget in seconds (default: 600). Do NOT shrink this to avoid MCP timeouts—use `wait_seconds` + `codex_wait` instead.",
+        },
+        wait_seconds: {
+          type: "number",
+          description:
+            "Max seconds to wait in this MCP call before returning a pending snapshot with `run_id` (default: 120, max: 150, 0 = return immediately).",
         },
       },
       required: ["cwd"],
+    },
+  },
+  {
+    name: "codex_wait",
+    description:
+      "Wait for a running Codex job (`run_id`) to finish or inspect its live progress snapshot. Returns the complete final result immediately if already finished, or waits up to `wait_seconds` (default 120s, max 150s, 0 = instant status check) and returns a `pending: true` progress snapshot if still running.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        run_id: {
+          type: "string",
+          description:
+            "The `run_id` returned by `codex_run`, `codex_reply`, `codex_review`, or a previous `codex_wait` call.",
+        },
+        wait_seconds: {
+          type: "number",
+          description:
+            "Max seconds to wait before returning a progress snapshot (default: 120, max: 150, 0 = instant non-blocking status check).",
+        },
+      },
+      required: ["run_id"],
+    },
+  },
+  {
+    name: "codex_cancel",
+    description:
+      "Cleanly terminate an active background Codex CLI run by `run_id` so it stops modifying files and releases its thread lock.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        run_id: {
+          type: "string",
+          description: "The active `run_id` to cancel.",
+        },
+        reason: {
+          type: "string",
+          description: "Optional human-readable cancellation reason.",
+        },
+      },
+      required: ["run_id"],
     },
   },
   {
@@ -1424,7 +1640,7 @@ async function handleToolCall(name, args = {}) {
     }
     cliArgs.push("-");
 
-    const res = await runCodex(cliArgs, {
+    const { run } = startCodexRun(cliArgs, {
       tool: "codex_run",
       cwd: args.cwd,
       sandbox,
@@ -1433,6 +1649,8 @@ async function handleToolCall(name, args = {}) {
       timeoutSeconds: args.timeout_seconds,
     });
 
+    const res = await waitForRun(run.id, normalizeWaitSeconds(args.wait_seconds));
+
     return {
       isError: !res.ok,
       content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
@@ -1440,6 +1658,29 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === "codex_reply") {
+    const threadId = String(args.thread_id || "");
+    const activeOnThread = findActiveRunByThreadId(threadId);
+    if (activeOnThread) {
+      const conflictRes = {
+        ok: false,
+        pending: false,
+        status: "running",
+        thread_id: threadId,
+        active_run_id: activeOnThread.id,
+        elapsed_seconds: Math.max(
+          0,
+          Math.round((Date.now() - activeOnThread.started_ms) / 1000)
+        ),
+        phase: activeOnThread.phase,
+        error: `Thread ${threadId} already has an active running job (${activeOnThread.id}). Your new prompt was NOT sent to avoid a thread-store writer conflict.`,
+        next_action: `Call codex_wait({ run_id: "${activeOnThread.id}" }) to wait for the active run to finish (or codex_cancel({ run_id: "${activeOnThread.id}" }) to abort it) before sending a follow-up codex_reply.`,
+      };
+      return {
+        isError: true,
+        content: [{ type: "text", text: JSON.stringify(conflictRes, null, 2) }],
+      };
+    }
+
     const cliArgs = ["exec"];
     if (args.sandbox) {
       cliArgs.push("-s", String(args.sandbox));
@@ -1454,17 +1695,19 @@ async function handleToolCall(name, args = {}) {
     if (args.skip_git_repo_check !== false) {
       cliArgs.push("--skip-git-repo-check");
     }
-    cliArgs.push(String(args.thread_id), "-");
+    cliArgs.push(threadId, "-");
 
-    const res = await runCodex(cliArgs, {
+    const { run } = startCodexRun(cliArgs, {
       tool: "codex_reply",
       cwd: args.cwd,
       sandbox: args.sandbox ? String(args.sandbox) : null,
       model: args.model ? String(args.model) : null,
-      threadId: String(args.thread_id || ""),
+      threadId,
       prompt: String(args.prompt || ""),
       timeoutSeconds: args.timeout_seconds,
     });
+
+    const res = await waitForRun(run.id, normalizeWaitSeconds(args.wait_seconds));
 
     return {
       isError: !res.ok,
@@ -1485,7 +1728,7 @@ async function handleToolCall(name, args = {}) {
       cliArgs.push(String(args.prompt));
     }
 
-    const res = await runCodex(cliArgs, {
+    const { run } = startCodexRun(cliArgs, {
       tool: "codex_review",
       cwd: args.cwd,
       sandbox: "read-only",
@@ -1494,8 +1737,44 @@ async function handleToolCall(name, args = {}) {
       timeoutSeconds: args.timeout_seconds,
     });
 
+    const res = await waitForRun(run.id, normalizeWaitSeconds(args.wait_seconds));
+
     return {
       isError: !res.ok,
+      content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+    };
+  }
+
+  if (name === "codex_wait") {
+    const targetId = String(args?.run_id || "");
+    const res = await waitForRun(targetId, normalizeWaitSeconds(args?.wait_seconds));
+    return {
+      isError: !res.ok,
+      content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+    };
+  }
+
+  if (name === "codex_cancel") {
+    const targetId = String(args?.run_id || "");
+    const reason = args?.reason
+      ? String(args.reason)
+      : "Cancelled by agent via codex_cancel";
+    const active = activeProcesses.get(targetId);
+    const cancelled = active ? active.cancel(reason) : false;
+    const run = runs.get(targetId);
+    const res = {
+      ok: cancelled,
+      run_id: targetId,
+      cancelled,
+      status: run ? run.status : "not_found",
+      message: cancelled
+        ? `Cancellation requested for ${targetId}.`
+        : run
+          ? `Run ${targetId} is not currently running (status: ${run.status}).`
+          : `Run not found: ${targetId}.`,
+    };
+    return {
+      isError: !cancelled,
       content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
     };
   }

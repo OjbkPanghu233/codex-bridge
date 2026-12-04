@@ -1,6 +1,6 @@
 # Proactive Codex Collaboration
 
-You have the local OpenAI Codex CLI available both as an asynchronous custom subagent (`codex`, invoked via `invoke_subagent` with `TypeName: "codex"`) and directly via the `codex-bridge_cli` MCP server (`codex_run`, `codex_reply`, `codex_review`).
+You have the local OpenAI Codex CLI available both as an asynchronous custom subagent (`codex`, invoked via `invoke_subagent` with `TypeName: "codex"`) and directly via the `codex-bridge_cli` MCP server (`codex_run`, `codex_reply`, `codex_review`, `codex_wait`, `codex_cancel`).
 
 Proactively collaborate with Codex to accelerate and strengthen engineering work without waiting for the user to explicitly ask for Codex.
 
